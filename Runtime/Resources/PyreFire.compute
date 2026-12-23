@@ -1,0 +1,244 @@
+// Burning gas on a grid: a flow (velocity, made divergence-free but for the swelling of what burns) that carries heat,
+// fuel and earth on a grid twice as fine. One box of air per fire; the scratch grids are shared by all of them.
+#pragma kernel Clear
+#pragma kernel MoveFlow
+#pragma kernel MoveFine
+#pragma kernel AdvectFlow
+#pragma kernel Curl
+#pragma kernel Forces
+#pragma kernel Divergence
+#pragma kernel Walls
+#pragma kernel Jacobi
+#pragma kernel Project
+#pragma kernel AdvectFine
+#pragma kernel Burn
+#pragma kernel ClearTrails
+#pragma kernel Trails
+#pragma kernel Light
+#include "PyreCommon.hlsl"
+
+int _N, _M;                     // cells a side: flow, fine
+float3 _Origin, _OldOrigin;
+float _Size, _OldSize, _Cell, _Dt, _Clock, _Seed;
+Texture3D<float4> _FlowIn; RWTexture3D<float4> _FlowOut;
+Texture3D<float4> _FineIn, _FineHat; RWTexture3D<float4> _FineOut;     // r heat, g fuel, b earth and soot, a burning now (1/s)
+Texture3D<float4> _CurlIn; RWTexture3D<float4> _CurlOut;
+Texture3D<float2> _PressureIn; RWTexture3D<float2> _PressureOut;       // r pressure, g solid
+Texture3D<float> _DivIn; RWTexture3D<float> _DivOut;
+Texture3D<float> _Solid;
+Texture3D<float2> _TrailIn; RWTexture3D<float2> _TrailOut;             // what the fragments left in this step: r earth, g heat
+Texture2D<float4> _Bed;                                                // burning ground: r height over the box's floor, g how much
+RWTexture3D<float4> _LightOut;
+Texture3D<float4> _Noise, _Swirl;                                      // three noises and their curl, tiling every 16 units
+SamplerState sampler_linear_clamp, sampler_linear_repeat;
+
+#define MOST_SOURCES 8
+struct Source { float3 at; float radius; float3 axis; float jet; float seed; float fuel; float dust; };
+float4 _SourceAt[MOST_SOURCES], _SourceAxis[MOST_SOURCES], _SourceHow[MOST_SOURCES]; int _SourceCount;    // at + radius; axis + jet; seed, fuel, dust
+Source SourceAt(int k) { Source s; s.at = _SourceAt[k].xyz; s.radius = _SourceAt[k].w; s.axis = _SourceAxis[k].xyz; s.jet = _SourceAxis[k].w; s.seed = _SourceHow[k].x; s.fuel = _SourceHow[k].y; s.dust = _SourceHow[k].z; return s; }
+struct Trail { float3 from; float radius; float3 to; float dust; float heat; float3 pad; };
+StructuredBuffer<Trail> _TrailList;
+float4 _JetFrom, _JetWay;       // xyz + on; direction + length
+float3 _Sun, _Wind;
+float _Expand, _Buoyancy, _Vorticity, _Turbulence, _Rate, _Cool, _Radiate, _SootMake, _SootFade, _BedOn, _TrailsOn;
+
+float3 Noise3(float3 p) { return _Noise.SampleLevel(sampler_linear_repeat, p / 16, 0).xyz; }
+float3 Swirl(float3 p) { return _Swirl.SampleLevel(sampler_linear_repeat, mul(float3x3(0.36, 0.48, -0.8, -0.8, 0.6, 0, 0.48, 0.64, 0.6), p) / 16, 0).xyz; } // turned off the axes
+bool Anything(float3 uvw) { return dot(_FineIn.SampleLevel(sampler_linear_clamp, uvw, 3.0), 1) > 0; } // is there gas near here (8 fine cells a texel)
+bool Inside(int3 p) { return all(p >= 0) && all(p < _N); }
+float SolidAt(int3 p) { float s = _Solid[clamp(p, 0, _N - 1)] > 0.75 ? 1.0 : 0.0; return Inside(p) ? s : (p.y < 0 ? 1.0 : 0.0); }
+float3 FlowAt(int3 p) { return SolidAt(p) > 0.5 ? 0 : _FlowIn[clamp(p, 0, _N - 1)].xyz; }
+float3 FlowPlace(int3 p) { return _Origin + (p + 0.5) * _Cell; }
+float3 FinePlace(int3 p) { return _Origin + (p + 0.5) * (_Size / _M); }
+float3 FlowSample(float3 uvw) { return _FlowIn.SampleLevel(sampler_linear_clamp, uvw, 0).xyz; }
+
+// How much of a blast's first burst is at a point: a ragged ball (some sides burst further), or a spear along its axis.
+float Burst(Source s, float3 p)
+{
+    float3 d = p - s.at; float r = length(d); float3 dir = d / max(r, 1e-3);
+    float n = Noise3(dir * 2.1 + s.seed).x + 0.55 * Noise3(dir * 5.3 - s.seed).x + 0.22 * Noise3(dir * 9.0 + s.seed * 2).x;
+    float along = dot(d, s.axis); float spear = length(d - s.axis * along) * 1.6 + max(0, -along) * 2 + max(0, along - s.radius * 2.2);
+    r = lerp(r, spear, s.jet);
+    return saturate((s.radius * (0.95 + 0.42 * n) - r) / (s.radius * 0.38));
+}
+float JetAt(float3 p)
+{
+    float3 d = p - _JetFrom.xyz; float along = dot(d, _JetWay.xyz), off = length(d - _JetWay.xyz * along), wide = 0.07 + 0.075 * max(along, 0);
+    return (_JetFrom.w > 0 && along > -0.05 && along < _JetWay.w * 0.55) ? saturate(1.6 * (1 - off / wide)) : 0;
+}
+
+[numthreads(4,4,4)] void Clear(uint3 id : SV_DispatchThreadID)
+{
+    _FineOut[id] = 0;
+    if (all(id < (uint)_N)) { _FlowOut[id] = 0; _PressureOut[id] = 0; }
+}
+
+// The box moves (or grows): what it held is laid where it was in the world.
+float3 Before(float3 uvw) { return (uvw * _Size + _Origin - _OldOrigin) / _OldSize; }
+[numthreads(4,4,4)] void MoveFlow(uint3 id : SV_DispatchThreadID)
+{
+    float3 u = Before((id + 0.5) / _N); bool there = all(u >= 0) && all(u <= 1);
+    _FlowOut[id] = there ? _FlowIn.SampleLevel(sampler_linear_clamp, u, 0) : float4(_Wind, 0); _PressureOut[id] = 0;
+}
+[numthreads(4,4,4)] void MoveFine(uint3 id : SV_DispatchThreadID)
+{
+    float3 u = Before((id + 0.5) / _M); bool there = all(u >= 0) && all(u <= 1);
+    _FineOut[id] = there ? _FineIn.SampleLevel(sampler_linear_clamp, u, 0) : 0;
+}
+
+[numthreads(4,4,4)] void AdvectFlow(uint3 u : SV_DispatchThreadID)
+{
+    int3 id = u; if (SolidAt(id) > 0.5) { _FlowOut[id] = 0; return; }
+    float3 uvw = (id + 0.5) / _N; float3 v = _FlowIn[id].xyz;
+    v = FlowSample(uvw - 0.5 * v * _Dt / _Size);
+    float3 o = FlowSample(uvw - v * _Dt / _Size);
+    float3 e = min(uvw, 1 - uvw); float edge = saturate(min(e.x, min(e.z, uvw.y > 0.5 ? e.y : 1)) * 10);
+    _FlowOut[id] = float4(lerp(_Wind, o, pow(lerp(0.8, 0.998, edge), _Dt * 60)), 0);
+}
+
+[numthreads(4,4,4)] void Curl(uint3 u : SV_DispatchThreadID)
+{
+    int3 i = u; const int3 X = int3(1,0,0), Y = int3(0,1,0), Z = int3(0,0,1);
+    float3 x = FlowAt(i+X) - FlowAt(i-X), y = FlowAt(i+Y) - FlowAt(i-Y), z = FlowAt(i+Z) - FlowAt(i-Z);
+    float3 c = float3(y.z - z.y, z.x - x.z, x.y - y.x) / (2 * _Cell); _CurlOut[i] = float4(c, length(c));
+}
+
+// Pressure on a grid of whole cells cannot see a flow that alternates from cell to cell: it would show in the flames as a
+// comb. This takes exactly that wave out along an axis and leaves the longer ones alone.
+float3 Comb(int3 i, int3 a, float3 v)
+{
+    if (SolidAt(i+a) + SolidAt(i-a) + SolidAt(i+2*a) + SolidAt(i-2*a) > 0.5) return 0;
+    return (4 * (FlowAt(i+a) + FlowAt(i-a)) - FlowAt(i+2*a) - FlowAt(i-2*a) - 6 * v) / 16;
+}
+
+[numthreads(4,4,4)] void Forces(uint3 u : SV_DispatchThreadID)
+{
+    int3 id = u; if (SolidAt(id) > 0.5) { _FlowOut[id] = 0; return; }
+    float3 p = FlowPlace(id), v = _FlowIn[id].xyz; float3 uvw = (id + 0.5) / _N;
+    v += Comb(id, int3(1,0,0), v) + Comb(id, int3(0,1,0), v) + Comb(id, int3(0,0,1), v);
+    float4 s = _FineIn.SampleLevel(sampler_linear_clamp, uvw, 0);
+    v.y += (_Buoyancy * s.r - 0.7 * s.b) * _Dt;
+    int3 a = clamp(id + 1, 0, _N-1), b = clamp(id - 1, 0, _N-1);
+    float3 g = float3(_CurlIn[int3(a.x,id.yz)].w - _CurlIn[int3(b.x,id.yz)].w, _CurlIn[int3(id.x,a.y,id.z)].w - _CurlIn[int3(id.x,b.y,id.z)].w, _CurlIn[int3(id.xy,a.z)].w - _CurlIn[int3(id.xy,b.z)].w);
+    float hot = saturate(s.r * 2 + s.b);
+    v += _Vorticity * _Cell * cross(g / (length(g) + 1e-3), _CurlIn[id].xyz) * _Dt * hot;
+    if (hot > 0) v += (Swirl(p * 1.7 + float3(0, -_Clock * 1.3, _Clock * 0.7)) + 1.3 * Swirl(p * 3.9 + float3(_Clock, -_Clock * 2.0, 0))) * (_Turbulence * hot * _Dt);
+    for (int k = 0; k < _SourceCount; k++)
+    {
+        Source q = SourceAt(k); float w = Burst(q, p);
+        v += (float3(0, 26.4, 0) + q.axis * (q.jet * 480)) * (w * _Dt);
+    }
+    float j = JetAt(p);
+    if (j > 0) { float3 n = Noise3(p * 6 - _JetWay.xyz * _Clock * 40) * 1.7; v = lerp(v, _JetWay.xyz * (_JetWay.w * 3.2) * (0.8 + 0.35 * n.x) + n * 1.6, saturate(j)); }
+    _FlowOut[id] = float4(clamp(v, -45, 45), 0);
+}
+
+// What burns swells: the flow must diverge there (unevenly, or a fire ball would be an egg).
+[numthreads(4,4,4)] void Divergence(uint3 u : SV_DispatchThreadID)
+{
+    int3 i = u; float3 uvw = (i + 0.5) / _N; const int3 X = int3(1,0,0), Y = int3(0,1,0), Z = int3(0,0,1);
+    float d = (FlowAt(i+X).x - FlowAt(i-X).x + FlowAt(i+Y).y - FlowAt(i-Y).y + FlowAt(i+Z).z - FlowAt(i-Z).z) / (2 * _Cell);
+    float burning = _FineIn.SampleLevel(sampler_linear_clamp, uvw, 0).a;
+    if (burning > 0) { float3 p = FlowPlace(i); d -= _Expand * burning * (1 + 1.1 * Noise3(p * 2.6 + _Seed).x + 0.8 * Noise3(p * 5.5 + _Seed).y); }
+    _DivOut[i] = SolidAt(i) > 0.5 ? 0 : d;
+}
+
+[numthreads(4,4,4)] void Walls(uint3 u : SV_DispatchThreadID) { _PressureOut[u] = float2(_PressureIn[u].x, SolidAt(u)); }
+
+float PressureAt(int3 q, float here)
+{
+    float2 v = _PressureIn[clamp(q, 0, _N-1)]; bool in_ = all(q < _N) && q.x >= 0 && q.z >= 0;
+    return (q.y < 0 || v.y > 0.5) ? here : in_ ? v.x : 0; // walls push back, the open sides let go
+}
+[numthreads(4,4,4)] void Jacobi(uint3 u : SV_DispatchThreadID)
+{
+    int3 i = u; const int3 X = int3(1,0,0), Y = int3(0,1,0), Z = int3(0,0,1); float2 c = _PressureIn[i];
+    float six = PressureAt(i+X,c.x) + PressureAt(i-X,c.x) + PressureAt(i+Y,c.x) + PressureAt(i-Y,c.x) + PressureAt(i+Z,c.x) + PressureAt(i-Z,c.x);
+    _PressureOut[i] = float2(c.y > 0.5 ? 0 : (six - _Cell * _Cell * _DivIn[i]) / 6, c.y);
+}
+[numthreads(4,4,4)] void Project(uint3 u : SV_DispatchThreadID)
+{
+    int3 i = u; const int3 X = int3(1,0,0), Y = int3(0,1,0), Z = int3(0,0,1); float2 q = _PressureIn[i]; float c = q.x;
+    float3 g = float3(PressureAt(i+X,c) - PressureAt(i-X,c), PressureAt(i+Y,c) - PressureAt(i-Y,c), PressureAt(i+Z,c) - PressureAt(i-Z,c)) / (2 * _Cell);
+    _FlowOut[i] = q.y > 0.5 ? 0 : float4(_FlowIn[i].xyz - g, 0);
+}
+
+// What burns, carried by the flow: there (AdvectFine), and with the error of going there and back put right (Burn).
+[numthreads(4,4,4)] void AdvectFine(uint3 u : SV_DispatchThreadID)
+{
+    float3 uvw = (u + 0.5) / _M; if (!Anything(uvw)) { _FineOut[u] = 0; return; }
+    float3 v = FlowSample(uvw - 0.5 * FlowSample(uvw) * _Dt / _Size);
+    _FineOut[u] = _FineIn.SampleLevel(sampler_linear_clamp, uvw - v * _Dt / _Size, 0);
+}
+[numthreads(4,4,4)] void Burn(uint3 u : SV_DispatchThreadID)
+{
+    int3 id = u; if (SolidAt((int3)(u / 2)) > 0.5) { _FineOut[id] = 0; return; }
+    float3 uvw = (id + 0.5) / _M, p = FinePlace(id); float4 s = 0;
+    if (Anything(uvw))
+    {
+        float3 v = FlowSample(uvw - 0.5 * FlowSample(uvw) * _Dt / _Size), sh = v * _Dt / _Size;
+        s = _FineHat[id] + 0.5 * (_FineIn[id] - _FineHat.SampleLevel(sampler_linear_clamp, uvw + sh, 0));
+        int3 b = floor((uvw - sh) * _M - 0.5); float4 lo = 1e9, hi = -1e9;
+        for (int k = 0; k < 8; k++) { float4 c = _FineIn[clamp(b + int3(k & 1, (k >> 1) & 1, (k >> 2) & 1), 0, _M-1)]; lo = min(lo, c); hi = max(hi, c); }
+        s = max(clamp(s, lo, hi), 0);
+    }
+    // ---- fed: by blasts, by the fragments' trails, by a jet, by burning ground
+    for (int k = 0; k < _SourceCount; k++)
+    {
+        Source q = SourceAt(k); float3 d = p - q.at; if (dot(d, d) > q.radius * q.radius * 9) continue;
+        float w = Burst(q, p); if (w > 0) { s.g = max(s.g, q.fuel * w); s.r = max(s.r, 0.80 * w); s.b = max(s.b, q.dust * w); }
+    }
+    if (_TrailsOn > 0) { float2 t = _TrailIn[id]; s.b = max(s.b, t.x); s.r = max(s.r, t.y); }
+    float j = JetAt(p); if (j > 0) { s.g = max(s.g, 0.55 * j); s.r = max(s.r, j); }
+    if (_BedOn > 0)
+    {
+        float4 bed = _Bed.SampleLevel(sampler_linear_clamp, uvw.xz, 0); float y = p.y - _Origin.y - bed.r / max(bed.g, 1e-3);
+        if (bed.g > 0.05 && y > -0.1 && y < 0.3)
+        {
+            float3 n = Noise3(float3(p.x * 1.6, _Clock * 1.7, p.z * 1.6)); float q = 0.54 * saturate(0.8 + 0.9 * n.x + 0.5 * n.y) * saturate(bed.g * 1.5);
+            s.g = max(s.g, q); s.r = max(s.r, q);
+        }
+    }
+    if (dot(s, 1) <= 0) { _FineOut[id] = 0; return; }
+    // ---- burns: fuel turns to heat and soot; heat cools (unevenly), and glows away fast while it is white
+    float burnt = s.g * (1 - exp(-_Rate * saturate(s.r * 2.5 - 0.2) * _Dt));
+    s.g -= burnt; s.r += burnt * 0.42; s.b += burnt * _SootMake; s.a = burnt / _Dt;
+    float r2 = s.r * s.r; s.r -= _Dt * (0.55 + 0.9 * saturate(Noise3(p * 1.1 + float3(0, -_Clock * 0.8, 0)).x + 0.5)) * (_Cool * s.r + _Radiate * r2 * r2);
+    s.b *= exp(-_SootFade * _Dt);
+    float3 e = min(uvw, 1 - uvw); float edge = min(e.x, e.z); if (uvw.y > 0.5) edge = min(edge, e.y);
+    s *= pow(lerp(0.9, 1, saturate(edge * 12)), _Dt * 60);
+    s.r = clamp(s.r, 0, 1.6);
+    _FineOut[id] = max(s.r, max(s.g, s.b)) < 0.002 ? 0 : s;
+}
+
+[numthreads(4,4,4)] void ClearTrails(uint3 id : SV_DispatchThreadID) { _TrailOut[id] = 0; }
+// One group a fragment: 4 places along the way it flew in this step, 5x5x5 fine cells round each.
+[numthreads(512,1,1)] void Trails(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID)
+{
+    uint n = t.x & 127; if (n >= 125) return; Trail s = _TrailList[g.x]; if (s.dust <= 0) return;
+    float h = _Size / _M; int3 i = floor((lerp(s.from, s.to, ((t.x >> 7) + 0.5) / 4) - _Origin) / h) + int3(n % 5, (n / 5) % 5, n / 25) - 2;
+    if (any(i < 1) || any(i >= _M - 1)) return;
+    float3 q = FinePlace(i), way = s.to - s.from; float k = saturate(dot(q - s.from, way) / max(dot(way, way), 1e-6));
+    float w = saturate(1.2 - length(q - s.from - way * k) / max(s.radius, h)); if (w <= 0) return;
+    w *= saturate(0.8 + Noise3(q * 2.3 + _Seed).x + 0.7 * Noise3(q * 6.1).y);
+    _TrailOut[i] = float2(s.dust, s.heat) * w;
+}
+
+// r: how much of the sun gets here; gba: the fire's own glow on the earth round it.
+[numthreads(4,4,4)] void Light(uint3 u : SV_DispatchThreadID)
+{
+    float3 uvw = (u + 0.5) / _N; if (!Anything(uvw)) { _LightOut[u] = float4(1, 0, 0, 0); return; }
+    const float st = 0.03; float d = 0; float3 glow = 0;
+    for (int k = 0; k < 18; k++) { float3 q = uvw + _Sun * (st * (k + 0.7)); if (any(q > 1) || any(q < 0)) break; d += _FineIn.SampleLevel(sampler_linear_clamp, q, 1).b; }
+    for (int m = 0; m < 14; m++)
+    {
+        float3 dir = m < 6 ? float3(m==0?1:m==1?-1:0, m==2?1:m==3?-1:0, m==4?1:m==5?-1:0) : normalize(float3((m&1)?1:-1, (m&2)?1:-1, (m&4)?1:-1));
+        float thr = 1;
+        for (int k = 1; k <= 3; k++)
+        {
+            float4 s = _FineIn.SampleLevel(sampler_linear_clamp, uvw + dir * (0.022 * k * k), k);
+            glow += thr * PyreGlow((s.r - 0.12) * 1.1) * saturate(s.r * 4) / k; thr *= exp(-s.b * 2.0 * k);
+        }
+    }
+    _LightOut[u] = float4(exp(-d * st * _Size * 3.0), glow / 14);
+}

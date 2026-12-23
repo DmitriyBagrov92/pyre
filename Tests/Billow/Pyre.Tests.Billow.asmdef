@@ -1,0 +1,11 @@
+{
+  "name": "Pyre.Tests.Billow",
+  "rootNamespace": "Pyre.Tests",
+  "references": ["Pyre.Runtime", "Pyre.Billow", "Billow.Runtime", "UnityEngine.TestRunner", "UnityEditor.TestRunner"],
+  "includePlatforms": ["Editor"],
+  "overrideReferences": true,
+  "precompiledReferences": ["nunit.framework.dll"],
+  "autoReferenced": false,
+  "defineConstraints": ["UNITY_INCLUDE_TESTS", "PYRE_BILLOW"],
+  "versionDefines": [{ "name": "dev.billow.smoke", "expression": "0.2.0", "define": "PYRE_BILLOW" }]
+}

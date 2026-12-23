@@ -1,0 +1,6 @@
+{
+  "name": "Pyre.Demo",
+  "rootNamespace": "Pyre.Demo",
+  "references": ["Pyre.Runtime", "Unity.RenderPipelines.Core.Runtime", "Unity.RenderPipelines.Universal.Runtime"],
+  "autoReferenced": true
+}

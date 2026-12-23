@@ -1,0 +1,8 @@
+{
+  "name": "Pyre.Billow",
+  "rootNamespace": "Pyre.Bridge",
+  "references": ["Pyre.Runtime", "Billow.Runtime"],
+  "autoReferenced": true,
+  "defineConstraints": ["PYRE_BILLOW"],
+  "versionDefines": [{ "name": "dev.billow.smoke", "expression": "0.2.0", "define": "PYRE_BILLOW" }]
+}

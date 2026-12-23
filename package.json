@@ -1,0 +1,31 @@
+{
+  "name": "dev.pyre.fire",
+  "version": "0.1.0",
+  "displayName": "Pyre — explosions and fire",
+  "description": "Cinematic explosions and fire for Unity (URP). Burning is simulated on the GPU: fuel, heat and gas that swells as it burns, on a grid of air round each fire. Explosions throw fragments that drag trails of earth through the cloud, burning ground sends up tongues of flame, a flamethrower's jet breaks on walls. Drawn by marching rays, lit by its own heat and the sun. Smoke is handed to Billow when it is installed, or to your own. Costs nothing while nothing burns.",
+  "unity": "6000.0",
+  "license": "MIT",
+  "documentationUrl": "https://github.com/DmitriyBagrov92/pyre#readme",
+  "changelogUrl": "https://github.com/DmitriyBagrov92/pyre/blob/main/CHANGELOG.md",
+  "licensesUrl": "https://github.com/DmitriyBagrov92/pyre/blob/main/LICENSE.md",
+  "keywords": [
+    "fire",
+    "explosion",
+    "flame",
+    "fluid",
+    "simulation",
+    "volumetric",
+    "vfx",
+    "urp"
+  ],
+  "dependencies": {
+    "com.unity.render-pipelines.universal": "17.0.0"
+  },
+  "samples": [
+    {
+      "displayName": "Demo",
+      "description": "A bare scene built by one script: a blast, a shaped charge, a fire that spreads and a flamethrower, one after another.",
+      "path": "Samples~/Demo"
+    }
+  ]
+}
